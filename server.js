@@ -954,13 +954,28 @@ app.put('/api/settings', authenticateToken, requirePermission('manageSystem'), (
 const downloadsDir = path.join(__dirname, 'downloads');
 if (!fs.existsSync(downloadsDir)) fs.mkdirSync(downloadsDir, { recursive: true });
 
-// Download Windows Agent Zip
-app.get(['/api/agent/download', '/api/agent/download-windows'], (req, res) => {
+// Download Windows Agent Zip via Proxy
+app.get(['/api/agent/download', '/api/agent/download-windows'], async (req, res) => {
+  if (process.env.AGENT_URL) {
+    try {
+      const response = await axios({
+        method: 'GET',
+        url: process.env.AGENT_URL,
+        responseType: 'stream'
+      });
+      res.setHeader('Content-Type', 'application/x-msdownload');
+      res.setHeader('Content-Disposition', 'attachment; filename="NexRemote-Windows-Agent.zip"');
+      return response.data.pipe(res);
+    } catch (err) {
+      console.error('[Server] Failed to proxy agent download:', err.message);
+      return res.status(500).json({ message: 'Failed to proxy agent download from Google Drive' });
+    }
+  }
   const exePath = path.join(downloadsDir, 'RemoteAgent Setup 1.0.0.exe');
   if (fs.existsSync(exePath)) {
     return res.download(exePath, 'NexRemote-Windows-Agent.exe');
   }
-  res.status(404).json({ message: 'Windows agent package not found' });
+  res.status(404).json({ message: 'Windows agent package not found (Set AGENT_URL env variable)' });
 });
 
 // Download Admin Controller
