@@ -27,6 +27,12 @@ const io = socketIO(server, {
   maxHttpBufferSize: 16 * 1024 * 1024
 });
 
+const { MongoClient } = require('mongodb');
+const axios = require('axios');
+const MONGODB_URI = process.env.MONGODB_URI;
+let db = null;
+let mongoCollection = null;
+
 const PORT = parseInt(process.env.PORT || '5001', 10);
 const JWT_SECRET = process.env.JWT_SECRET || 'remote-device-manager-secret';
 const dataDir = path.join(__dirname, 'data');
@@ -116,99 +122,78 @@ function migrateState(state) {
   return changed;
 }
 
-function ensureDataFile() {
-  if (fs.existsSync(dataFile)) {
-    let state;
-    try {
-      state = JSON.parse(fs.readFileSync(dataFile, 'utf8'));
-    } catch (e) {
-      state = null;
+async function initMongoDB() {
+  if (!MONGODB_URI) return false;
+  try {
+    const client = new MongoClient(MONGODB_URI);
+    await client.connect();
+    db = client.db();
+    mongoCollection = db.collection('state');
+    const doc = await mongoCollection.findOne({ _id: 'global' });
+    if (doc && doc.data) {
+      memoryState = doc.data;
     }
-    if (state) {
-      if (migrateState(state)) {
-        writeState(state);
-      }
-    }
-    return;
+    console.log('[Server] Connected to MongoDB Atlas');
+    return true;
+  } catch (err) {
+    console.error('[Server] MongoDB Connection Error:', err.message);
+    return false;
   }
-  if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
-  const initialState = {
-    users: [
-      {
-        id: 'user-owner-1',
-        fullName: 'คุณธนพัฒน์ รุ่งเรือง',
-        email: 'admin',
-        password: bcrypt.hashSync('12345', 10),
-        role: 'owner',
-        status: 'active',
-        createdAt: new Date().toISOString(),
-        lastLogin: null,
-        permissions: ['viewDashboard', 'manageDevices', 'manageUsers', 'manageSystem', 'remoteControl']
+}
+
+async function ensureState() {
+  await initMongoDB();
+  let state = memoryState;
+  
+  if (!state && !MONGODB_URI) {
+    if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
+    try {
+      if (fs.existsSync(dataFile)) {
+        state = JSON.parse(fs.readFileSync(dataFile, 'utf8'));
       }
-    ],
-    devices: [
-      {
-        id: 'device-001',
-        name: 'SERVER-01',
-        code: 'DEV-1001',
-        os: 'Windows Server 2022',
-        version: '21H2',
-        ipAddress: '10.10.10.11',
-        cpu: 'Intel Xeon E5-2680',
-        ram: '32 GB',
-        disk: '2 TB SSD',
-        status: 'online',
-        lastSeen: new Date().toISOString(),
-        owner: 'owner@remotemanager.com',
-        isDemo: true,
-        demoSeed: 1
+    } catch (e) {}
+  }
+  
+  if (!state || !state.users) {
+    const initialState = {
+      users: [
+        {
+          id: 'user-owner-1',
+          fullName: 'ผู้ดูแลระบบสูงสุด',
+          email: 'admin',
+          password: bcrypt.hashSync('12345', 10),
+          role: 'owner',
+          status: 'active',
+          createdAt: new Date().toISOString(),
+          lastLogin: null,
+          permissions: ['viewDashboard', 'manageDevices', 'manageUsers', 'manageSystem', 'remoteControl']
+        }
+      ],
+      devices: [],
+      sessions: [],
+      auditLogs: [],
+      notifications: [],
+      settings: {
+        organizationName: 'NexRemote',
+        logoUrl: '',
+        language: 'ไทย',
+        timezone: 'Asia/Bangkok',
+        smtp: '',
+        backup: 'Daily at 02:00',
+        streamQuality: 'balanced',
+        maxFps: '30'
       },
-      {
-        id: 'device-002',
-        name: 'WORKSTATION-02',
-        code: 'DEV-1002',
-        os: 'Ubuntu 22.04',
-        version: '22.04 LTS',
-        ipAddress: '10.10.10.22',
-        cpu: 'AMD Ryzen 7',
-        ram: '16 GB',
-        disk: '500 GB NVMe',
-        status: 'offline',
-        lastSeen: new Date(Date.now() - 1000 * 60 * 60 * 26).toISOString(),
-        owner: 'admin@remotemanager.com'
-      },
-      {
-        id: 'device-003',
-        name: 'POS-03',
-        code: 'DEV-1003',
-        os: 'Windows 11',
-        version: '23H2',
-        ipAddress: '10.10.10.33',
-        cpu: 'Intel i5',
-        ram: '8 GB',
-        disk: '256 GB SSD',
-        status: 'online',
-        lastSeen: new Date().toISOString(),
-        owner: 'tech@remotemanager.com',
-        isDemo: true,
-        demoSeed: 3
-      }
-    ],
-    sessions: [],
-    auditLogs: [],
-    notifications: [],
-    settings: {
-      organizationName: 'NexRemote',
-      logoUrl: '',
-      language: 'ไทย',
-      timezone: 'Asia/Bangkok',
-      smtp: '',
-      backup: 'Daily at 02:00',
-      streamQuality: 'balanced',
-      maxFps: '30'
+      blockedApps: []
+    };
+    memoryState = initialState;
+    migrateState(memoryState);
+    writeState(memoryState);
+  } else {
+    memoryState = state;
+    if (migrateState(memoryState)) {
+      writeState(memoryState);
     }
-  };
-  fs.writeFileSync(dataFile, JSON.stringify(initialState, null, 2));
+  }
 }
 
 let memoryState = null;
@@ -216,34 +201,29 @@ let saveDebounceTimer = null;
 
 function readState() {
   if (memoryState) return memoryState;
-  ensureDataFile();
-  try {
-    const raw = fs.readFileSync(dataFile, 'utf8');
-    memoryState = JSON.parse(raw);
-    return memoryState;
-  } catch (err) {
-    if (memoryState) return memoryState;
-    console.error('[Server] Warning: Failed to read database.json, using fallback:', err.message);
-    try {
-      ensureDataFile();
-      return JSON.parse(fs.readFileSync(dataFile, 'utf8'));
-    } catch (e) {
-      return { users: [], devices: [], groups: [], auditLogs: [], notifications: [], settings: {}, sessions: [] };
-    }
-  }
+  return { users: [], devices: [], groups: [], auditLogs: [], notifications: [], settings: {}, sessions: [], blockedApps: [] };
 }
 
 function writeState(state) {
   memoryState = state;
   if (saveDebounceTimer) return;
-  saveDebounceTimer = setTimeout(() => {
+  saveDebounceTimer = setTimeout(async () => {
     saveDebounceTimer = null;
-    try {
-      fs.writeFileSync(dataFile, JSON.stringify(memoryState, null, 2));
-    } catch (err) {
-      console.error('[Server] Warning: Could not write database.json (file locked):', err.message);
+    if (mongoCollection) {
+      try {
+        await mongoCollection.updateOne({ _id: 'global' }, { $set: { data: memoryState } }, { upsert: true });
+      } catch (err) {
+        console.error('[Server] Error writing to MongoDB:', err.message);
+      }
+    } else {
+      try {
+        if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
+        fs.writeFileSync(dataFile, JSON.stringify(memoryState, null, 2));
+      } catch (err) {
+        console.error('[Server] Warning: Could not write database.json:', err.message);
+      }
     }
-  }, 100);
+  }, 1000);
 }
 
 /** ---------- Auth ---------- */
@@ -1196,9 +1176,9 @@ app.get('*', (req, res, next) => {
 
 /** ---------- Start ---------- */
 function startServer(port, maxPort = port + 10) {
-  server.listen(port)
-    .on('listening', () => {
-      ensureDataFile();
+  ensureState().then(() => {
+    server.listen(port)
+      .on('listening', () => {
       const state = readState();
       console.log(`\n🖥️  NexRemote Server running on port ${port}`);
       console.log(`🔌 API: http://localhost:${port}/api/health`);
@@ -1214,6 +1194,7 @@ function startServer(port, maxPort = port + 10) {
       console.error('Server failed to start:', err);
       process.exit(1);
     });
+  });
 }
 
 startServer(PORT);
